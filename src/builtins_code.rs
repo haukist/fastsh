@@ -1623,6 +1623,7 @@ mod tests {
             stats: Arc::new(crate::shell::ExecStats::default()),
             root: None,
             abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
         };
         let (c, out, err) = run_outline_sync(
             &["--max-lines".into(), "0".into(), "m.rs".into()],

@@ -240,6 +240,7 @@ pub(crate) struct ExecCtx {
     pub stats: Arc<ExecStats>,
     pub root: Option<PathBuf>,
     pub abort_event: Option<Arc<OwnedHandle>>,
+    pub allowed_read_files: Arc<Vec<PathBuf>>,
 }
 
 impl ExecCtx {
@@ -251,7 +252,22 @@ impl ExecCtx {
     ) -> Result<PathBuf, String> {
         let candidate = resolve_arg_path(cwd, raw);
         match &self.root {
-            Some(r) => check_path_within_root_access(r, &candidate, access),
+            Some(r) => match check_path_within_root_access(r, &candidate, access) {
+                Ok(p) => Ok(p),
+                Err(err) => {
+                    if access == PathAccess::Read && !self.allowed_read_files.is_empty() {
+                        if let Ok(canon) = canonicalize_clean(&candidate) {
+                            if self.allowed_read_files.iter().any(|allowed| {
+                                path_starts_with_ci(allowed, &canon)
+                                    && path_starts_with_ci(&canon, allowed)
+                            }) {
+                                return Ok(canon);
+                            }
+                        }
+                    }
+                    Err(err)
+                }
+            },
             None => Ok(candidate),
         }
     }
@@ -1604,6 +1620,17 @@ async fn run_command_with_root_and_env(
     root: Option<&Path>,
     extra_env: Option<&HashMap<OsString, OsString>>,
 ) -> anyhow::Result<RunOutput> {
+    run_command_with_root_env_and_files(cmd, cwd, timeout_ms, root, extra_env, Vec::new()).await
+}
+
+async fn run_command_with_root_env_and_files(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+    extra_env: Option<&HashMap<OsString, OsString>>,
+    allowed_read_files: Vec<PathBuf>,
+) -> anyhow::Result<RunOutput> {
     let start = Instant::now();
     let root_owned = root
         .map(|r| canonicalize_clean(r).map_err(|_| blocked_root_err()))
@@ -1679,6 +1706,7 @@ async fn run_command_with_root_and_env(
         stats: stats_for_thread.clone(),
         root: root_owned,
         abort_event: abort_event.clone(),
+        allowed_read_files: Arc::new(allowed_read_files),
     };
 
     let (exit_code, stdout, stderr) = tokio::task::spawn_blocking(move || -> anyhow::Result<(i32, String, String)> {
@@ -1790,7 +1818,18 @@ pub async fn run_batch_with_root(
 struct JobDone {
     ok: bool,
     out_val: String,
-    file_val: Option<String>,
+    file_val: Option<PathBuf>,
+}
+
+struct BatchTempCleaner(Arc<parking_lot::Mutex<Vec<PathBuf>>>);
+
+impl Drop for BatchTempCleaner {
+    fn drop(&mut self) {
+        let paths = std::mem::take(&mut *self.0.lock());
+        for p in paths {
+            let _ = fs::remove_file(p);
+        }
+    }
 }
 
 fn validate_batch_dag(jobs: &[BatchJob]) -> Result<(), String> {
@@ -1904,6 +1943,14 @@ pub async fn run_batch_with_opts(
             .filter_map(|(i, j)| j.id.as_ref().map(|id| (id.clone(), i)))
             .collect(),
     );
+    let referenced_ids: Arc<HashSet<usize>> = Arc::new(
+        jobs.iter()
+            .flat_map(|j| j.after.iter().chain(j.after_any.iter()))
+            .filter_map(|dep| id_map.get(dep).copied())
+            .collect(),
+    );
+    let temp_files = Arc::new(parking_lot::Mutex::new(Vec::<PathBuf>::new()));
+    let _temp_cleaner = BatchTempCleaner(temp_files.clone());
     let done_states: Arc<parking_lot::Mutex<Vec<Option<JobDone>>>> =
         Arc::new(parking_lot::Mutex::new(vec![None; n]));
 
@@ -1912,6 +1959,8 @@ pub async fn run_batch_with_opts(
         let notify = notify.clone();
         let aborted = aborted.clone();
         let id_map = id_map.clone();
+        let referenced_ids = referenced_ids.clone();
+        let temp_files = temp_files.clone();
         let done_states = done_states.clone();
         let my_idx = job
             .id
@@ -1920,6 +1969,7 @@ pub async fn run_batch_with_opts(
 
         async move {
             let mut dep_env: HashMap<OsString, OsString> = HashMap::new();
+            let mut dep_allowed_files: Vec<PathBuf> = Vec::new();
             let mut skip_reason: Option<String> = None;
             let has_after_any = !job.after_any.is_empty();
 
@@ -1943,7 +1993,11 @@ pub async fn run_batch_with_opts(
                                 Some(st) => {
                                     dep_env.insert(OsString::from(format!("OUT_{dep_id}")), OsString::from(&st.out_val));
                                     if let Some(ref fp) = st.file_val {
-                                        dep_env.insert(OsString::from(format!("FILE_{dep_id}")), OsString::from(fp));
+                                        dep_env.insert(
+                                            OsString::from(format!("FILE_{dep_id}")),
+                                            fp.as_os_str().to_os_string(),
+                                        );
+                                        dep_allowed_files.push(fp.clone());
                                     }
                                 }
                             }
@@ -1958,7 +2012,11 @@ pub async fn run_batch_with_opts(
                                     Some(st) => {
                                         dep_env.insert(OsString::from(format!("OUT_{dep_id}")), OsString::from(&st.out_val));
                                         if let Some(ref fp) = st.file_val {
-                                            dep_env.insert(OsString::from(format!("FILE_{dep_id}")), OsString::from(fp));
+                                            dep_env.insert(
+                                                OsString::from(format!("FILE_{dep_id}")),
+                                                fp.as_os_str().to_os_string(),
+                                            );
+                                            dep_allowed_files.push(fp.clone());
                                         }
                                     }
                                 }
@@ -1988,12 +2046,13 @@ pub async fn run_batch_with_opts(
                 if fail_fast && !has_after_any && aborted.load(Ordering::Relaxed) {
                     Err("skipped: fail_fast aborted batch".to_string())
                 } else {
-                    run_command_with_root_and_env(
+                    run_command_with_root_env_and_files(
                         &job.cmd,
                         job.cwd.as_deref(),
                         job.timeout_ms,
                         root,
                         if dep_env.is_empty() { None } else { Some(&dep_env) },
+                        dep_allowed_files,
                     )
                     .await
                     .map_err(|e| e.to_string())
@@ -2012,10 +2071,12 @@ pub async fn run_batch_with_opts(
                 let (out_val, file_val) = match &res {
                     Ok(r) => {
                         let trimmed = r.stdout.trim_end().to_string();
-                        let file_opt = if trimmed.len() > 4096 {
-                            crate::output::save_overflow_file(&r.stdout)
-                                .ok()
-                                .map(|p| p.to_string_lossy().into_owned())
+                        let file_opt = if referenced_ids.contains(&idx) || trimmed.len() > 4096 {
+                            crate::output::save_overflow_file(&r.stdout).ok().map(|p| {
+                                let canon = canonicalize_clean(&p).unwrap_or(p);
+                                temp_files.lock().push(canon.clone());
+                                canon
+                            })
                         } else {
                             None
                         };
@@ -8058,6 +8119,46 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn batch_file_var_under_root_and_cleanup() {
+        let base = std::env::temp_dir().join(format!("fastsh_batch_file_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let jobs = vec![
+            BatchJob {
+                id: Some("a".into()),
+                cmd: "echo tiny_payload".into(),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+            BatchJob {
+                id: Some("b".into()),
+                cmd: r#"echo PATH="$FILE_a"; cat "$FILE_a""#.into(),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: vec!["a".into()],
+                after_any: vec![],
+            },
+        ];
+        let batch_res = run_batch_with_root(jobs, Some(2), Some(&base)).await;
+        let b_out = batch_res.results[1].as_ref().unwrap();
+        assert_eq!(b_out.exit_code, 0, "stderr: {}", b_out.stderr);
+        assert!(b_out.stdout.contains("tiny_payload"), "stdout: {}", b_out.stdout);
+        let file_line = b_out.stdout.lines().find(|l| l.starts_with("PATH=")).unwrap();
+        let leaked_path = PathBuf::from(&file_line["PATH=".len()..]);
+        assert!(
+            !leaked_path.exists(),
+            "batch temp file {} should have been cleaned up",
+            leaked_path.display()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
