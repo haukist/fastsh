@@ -2148,10 +2148,10 @@ fn root_has_gitignore(roots: &[PathBuf]) -> bool {
     })
 }
 
-fn emit_skipped_hint(stats: &ExecStats, skipped: usize) {
+fn emit_skipped_hint(stats: &ExecStats, skipped: usize, flag_hint: &str) {
     if skipped > 0 {
         if let Ok(mut h) = stats.hint.lock() {
-            *h = Some(format!("{skipped} hidden/ignored skipped (pass -HI for all)"));
+            *h = Some(format!("{skipped} hidden/ignored skipped (pass {flag_hint} for all)"));
         }
     }
 }
@@ -2597,6 +2597,8 @@ fn run_search_sync(
     let mut builder = RegexMatcherBuilder::new();
     builder.fixed_strings(fixed_strings);
     builder.crlf(true);
+    // Enable `(?m)` so `^` and `$` match every line boundary rather than whole-buffer ends.
+    builder.multi_line(true);
     if ignore_case {
         builder.case_insensitive(true);
     } else if smart_case {
@@ -3137,14 +3139,30 @@ fn run_rg_counts(
     stdin: &mut ShellPipeReader,
 ) -> Result<(i32, String, String), (i32, String)> {
     let mut counts = vec![0usize; patterns.len()];
-    let use_ac = fixed_strings && !word_regexp;
+    let all_lower = !patterns.iter().any(|p| p.chars().any(|c| c.is_uppercase()));
+    let all_has_upper = patterns.iter().all(|p| p.chars().any(|c| c.is_uppercase()));
+    let ac_ci = if ignore_case {
+        Some(true)
+    } else if smart_case {
+        if all_lower {
+            Some(true)
+        } else if all_has_upper {
+            Some(false)
+        } else {
+            None
+        }
+    } else {
+        Some(false)
+    };
+    let use_ac = fixed_strings && !word_regexp && ac_ci.is_some();
     let ac = if use_ac {
-        let norm_pats: Vec<String> = if ignore_case {
+        let ci = ac_ci.unwrap();
+        let norm_pats: Vec<String> = if ci {
             patterns.iter().map(|p| p.to_ascii_lowercase()).collect()
         } else {
             patterns.to_vec()
         };
-        Some((AhoCorasick::new(&norm_pats).map_err(|e| (2, format!("rg: {e}")))?, ignore_case))
+        Some((AhoCorasick::new(&norm_pats).map_err(|e| (2, format!("rg: {e}")))?, ci))
     } else {
         None
     };
@@ -3479,7 +3497,7 @@ fn run_rg_files(
                 .map(|e| format_path_display(cwd, &e.abs_path))
                 .collect();
             list.sort();
-            emit_skipped_hint(stats, tree.skipped_ignored);
+            emit_skipped_hint(stats, tree.skipped_ignored, "--hidden --no-ignore");
             let code = if list.is_empty() { 1 } else { 0 };
             let mut out = list.join("\n");
             if !out.is_empty() {
@@ -3918,7 +3936,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
                 })
                 .collect();
             list.sort();
-            emit_skipped_hint(stats, tree.skipped_ignored);
+            emit_skipped_hint(stats, tree.skipped_ignored, "-HI");
             let mut out = if null_sep { list.join("\0") } else { list.join("\n") };
             if !out.is_empty() {
                 out.push(if null_sep { '\0' } else { '\n' });
@@ -4081,7 +4099,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         let t = std::mem::take(&mut *tree_entries.lock().unwrap_or_else(|e| e.into_inner()));
         cache.put_tree(&roots[0], hidden, no_ignore, max_depth, t, skipped_note, Some(ticket));
     }
-    emit_skipped_hint(stats, skipped_note);
+    emit_skipped_hint(stats, skipped_note, "-HI");
 
     let mut list = out_paths.lock().map_err(|_| "lock poisoned".to_string())?;
     list.sort();
@@ -8040,6 +8058,70 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn search_line_anchors_match_every_line_lf_and_crlf() {
+        let base = std::env::temp_dir().join(format!("fastsh_anchor_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("lf.txt"), "x total\nkeep\n").unwrap();
+        fs::write(base.join("crlf.txt"), "x total\r\nkeep\r\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        for file in ["lf.txt", "crlf.txt"] {
+            for (cmd, want) in [
+                ("grep 'total$'", "x total"),
+                ("grep -v ' total$'", "keep"),
+                ("grep '^keep'", "keep"),
+                ("rg -N 'total$'", "x total"),
+                ("cat FILE | grep -v ' total$'", "keep"),
+            ] {
+                let full_cmd = if cmd.contains("FILE") {
+                    cmd.replace("FILE", file)
+                } else {
+                    format!("{cmd} {file}")
+                };
+                let out = run_command(&full_cmd, Some(&cwd), None).await.unwrap();
+                assert_eq!(out.exit_code, 0, "{full_cmd}: {}", out.stderr);
+                assert_eq!(out.stdout.trim_end(), want, "{full_cmd}: {}", out.stderr);
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_files_hint_and_counts_smart_case() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_hint_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("src_text.txt"), "foo\nFoo\nBAR\n").unwrap();
+        fs::write(base.join(".gitignore"), "ignored.log\n").unwrap();
+        fs::write(base.join("ignored.log"), "secret\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let fd_res = run_command("fd", Some(&cwd), None).await.unwrap();
+        assert!(
+            fd_res.hint.as_deref().unwrap_or("").contains("-HI"),
+            "fd hint: {:?}",
+            fd_res.hint
+        );
+        let rg_files = run_command("rg --files", Some(&cwd), None).await.unwrap();
+        assert!(
+            rg_files.hint.as_deref().unwrap_or("").contains("--hidden --no-ignore"),
+            "hint: {:?}",
+            rg_files.hint
+        );
+        let rg_cnt_lc = run_command("rg --counts -F -S -e foo src_text.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert!(rg_cnt_lc.stdout.contains("foo\t2"), "out: {}", rg_cnt_lc.stdout);
+        let rg_cnt_mix = run_command("rg --counts -F -S -e foo -e BAR src_text.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert!(rg_cnt_mix.stdout.contains("foo\t2"), "out: {}", rg_cnt_mix.stdout);
+        assert!(rg_cnt_mix.stdout.contains("BAR\t1"), "out: {}", rg_cnt_mix.stdout);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
