@@ -490,9 +490,13 @@ pub fn preprocess_command(cmd: &str) -> String {
             continue;
         }
 
-        if in_double_quote && ch == '\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+        if in_double_quote
+            && ch == '\\'
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b'\\' | b'"')
+        {
             out.push('\\');
-            out.push('"');
+            out.push(bytes[i + 1] as char);
             i += 2;
             continue;
         }
@@ -525,7 +529,13 @@ pub fn preprocess_command(cmd: &str) -> String {
             }
         }
 
-        if at_boundary && ch == '/' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() && bytes[i + 2] == b'/' {
+        if at_boundary
+            && !in_double_quote
+            && ch == '/'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_alphabetic()
+            && bytes[i + 2] == b'/'
+        {
             let drive = (bytes[i + 1] as char).to_ascii_uppercase();
             out.push(drive);
             out.push(':');
@@ -5595,6 +5605,7 @@ struct GuardedRmCommand {
 fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
     let mut recursive = false;
     let mut force = false;
+    let mut remove_empty_dirs = false;
     let mut paths = Vec::new();
     let mut after_dashdash = false;
     for a in args {
@@ -5607,7 +5618,7 @@ fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, Stri
                 match c {
                     'r' | 'R' => recursive = true,
                     'f' => force = true,
-                    'd' => {}
+                    'd' => remove_empty_dirs = true,
                     other => {
                         return (1, String::new(), format!("rm: unsupported flag '-{other}'\n"));
                     }
@@ -5659,8 +5670,12 @@ fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, Stri
         } else if meta.is_dir() {
             if recursive {
                 fs::remove_dir_all(&clean)
-            } else {
+            } else if remove_empty_dirs {
                 fs::remove_dir(&clean)
+            } else {
+                err.push_str(&format!("rm: {raw}: is a directory\n"));
+                code = 1;
+                continue;
             }
         } else {
             fs::remove_file(&clean)
@@ -6052,6 +6067,42 @@ fn sort_key_slice(line: &str, key_col: Option<usize>, field_sep: Option<char>) -
     }
 }
 
+fn parse_sort_key_spec(
+    spec: &str,
+    key_col: &mut Option<usize>,
+    numeric: &mut bool,
+    reverse: &mut bool,
+    human: &mut bool,
+    ignore_case: &mut bool,
+) -> Result<(), String> {
+    let mut parts = spec.split(',');
+    let start = parts.next().unwrap_or("");
+    let digits_end = start
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(start.len());
+    let col = start[..digits_end]
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("sort: invalid key specification '{spec}'"))?;
+    *key_col = Some(col);
+    for part in std::iter::once(&start[digits_end..]).chain(parts) {
+        for ch in part.chars() {
+            match ch {
+                '0'..='9' | '.' | 'b' => {}
+                'n' => *numeric = true,
+                'r' => *reverse = true,
+                'h' => *human = true,
+                'f' => *ignore_case = true,
+                other => {
+                    return Err(format!("sort: unsupported key modifier '-{other}' in '{spec}'"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_sort_sync(
     args: &[String],
     cwd: &Path,
@@ -6080,9 +6131,20 @@ fn run_sort_sync(
         }
         if !after_dashdash && arg == "-k" {
             i += 1;
-            if let Some(v) = args.get(i) {
-                let col_str = v.split([',', '.']).next().unwrap_or(v);
-                key_col = col_str.parse::<usize>().ok().filter(|&n| n > 0);
+            let Some(v) = args.get(i) else {
+                let _ = stderr.write_line("sort: option '-k' requires an argument");
+                return 2;
+            };
+            if let Err(msg) = parse_sort_key_spec(
+                v,
+                &mut key_col,
+                &mut numeric,
+                &mut reverse,
+                &mut human,
+                &mut ignore_case,
+            ) {
+                let _ = stderr.write_line(&msg);
+                return 2;
             }
             i += 1;
             continue;
@@ -6096,8 +6158,17 @@ fn run_sort_sync(
             continue;
         }
         if !after_dashdash && arg.starts_with("-k") && arg.len() > 2 {
-            let col_str = arg[2..].split([',', '.']).next().unwrap_or(&arg[2..]);
-            key_col = col_str.parse::<usize>().ok().filter(|&n| n > 0);
+            if let Err(msg) = parse_sort_key_spec(
+                &arg[2..],
+                &mut key_col,
+                &mut numeric,
+                &mut reverse,
+                &mut human,
+                &mut ignore_case,
+            ) {
+                let _ = stderr.write_line(&msg);
+                return 2;
+            }
             i += 1;
             continue;
         }
@@ -8119,6 +8190,46 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn rm_empty_dir_preprocess_and_sort_k() {
+        let base = std::env::temp_dir().join(format!("fastsh_builtins_suite_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("empty_d")).unwrap();
+        fs::create_dir_all(base.join("keep_d")).unwrap();
+        fs::write(base.join("data.txt"), "b 10\na 2\nc 20\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // 1. rm rejects empty directory without -r/-d, succeeds with -d
+        let rm_err = run_command("rm empty_d", Some(&cwd), None).await.unwrap();
+        assert_ne!(rm_err.exit_code, 0);
+        assert!(rm_err.stderr.to_ascii_lowercase().contains("is a directory"));
+        assert!(base.join("empty_d").is_dir());
+
+        let rm_d = run_command("rm -d keep_d", Some(&cwd), None).await.unwrap();
+        assert_eq!(rm_d.exit_code, 0, "stderr: {}", rm_d.stderr);
+        assert!(!base.join("keep_d").exists());
+
+        // 2. preprocess_command preserves double-quoted regexes and trailing \\"
+        assert_eq!(preprocess_command(r#"sed "/a/d" file.txt"#), r#"sed "/a/d" file.txt"#);
+        assert_eq!(preprocess_command(r#"awk "/a/ {print}" file.txt"#), r#"awk "/a/ {print}" file.txt"#);
+        assert_eq!(preprocess_command(r#"echo "foo\\" > /dev/null"#), r#"echo "foo\\" > NUL"#);
+        assert_eq!(preprocess_command(r#"echo "foo\\"; ls /f/bar"#), r#"echo "foo\\"; ls F:/bar"#);
+        let sed_out = run_command(r#"sed "/a/d" data.txt"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(sed_out.exit_code, 0, "stderr: {}", sed_out.stderr);
+        assert_eq!(sed_out.stdout.replace("\r\n", "\n"), "b 10\nc 20\n");
+
+        // 3. sort -k 2n and -k 2,2nr
+        let s_asc = run_command("sort -k 2n data.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(s_asc.exit_code, 0);
+        assert_eq!(s_asc.stdout.replace("\r\n", "\n"), "a 2\nb 10\nc 20\n");
+        let s_desc = run_command("sort -k 2,2nr data.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(s_desc.stdout.replace("\r\n", "\n"), "c 20\nb 10\na 2\n");
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
