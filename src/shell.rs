@@ -667,6 +667,8 @@ struct AstWalkInfo {
     has_unpiped_fetch: bool,
     is_single_fetch: bool,
     sim_cwd: Option<PathBuf>,
+    subst_depth: usize,
+    extra_env_upper: HashSet<String>,
 }
 
 fn check_redirect_within_root(
@@ -752,6 +754,24 @@ fn collect_sequence(
                     "[blocked by --root: direct PWD assignment is not allowed under --root]"
                         .to_string(),
                 );
+            }
+            if ev.name.bytes().any(|b| b.is_ascii_lowercase()) {
+                if info.subst_depth > 0 {
+                    return Err(format!(
+                        "lowercase assignment `{}=` inside $(...) is not supported: use an UPPERCASE name",
+                        ev.name
+                    ));
+                }
+                let upper = ev.name.to_ascii_uppercase();
+                if upper == "PWD"
+                    || std::env::var_os(&ev.name).is_some()
+                    || info.extra_env_upper.contains(&upper)
+                {
+                    return Err(format!(
+                        "`{}=` collides with an environment variable (names are case-insensitive on Windows): use another name, or `export` to override it",
+                        ev.name
+                    ));
+                }
             }
             info.has_builtin = true;
             collect_word_subcommands(&ev.value, cwd, root, info)?;
@@ -908,11 +928,19 @@ fn collect_word_subcommands(
 ) -> Result<(), String> {
     for part in word.parts() {
         match part {
-            WordPart::Command(sub) => collect_ast_commands(sub, cwd, root, info)?,
+            WordPart::Command(sub) => {
+                info.subst_depth += 1;
+                let res = collect_ast_commands(sub, cwd, root, info);
+                info.subst_depth -= 1;
+                res?;
+            }
             WordPart::Quoted(inner) => {
                 for p in inner {
                     if let WordPart::Command(sub) = p {
-                        collect_ast_commands(sub, cwd, root, info)?;
+                        info.subst_depth += 1;
+                        let res = collect_ast_commands(sub, cwd, root, info);
+                        info.subst_depth -= 1;
+                        res?;
                     }
                 }
             }
@@ -925,6 +953,42 @@ fn collect_word_subcommands(
         }
     }
     Ok(())
+}
+
+/// `deno_task_shell` uppercases variable names on read (`get_var`) and `export`,
+/// whereas `Sequence::ShellVar` stores them verbatim. Uppercasing assignment names
+/// keeps `$name` expansion consistent on Windows.
+fn uppercase_var_names(list: &mut SequentialList) {
+    for item in &mut list.items {
+        uppercase_sequence(&mut item.sequence);
+    }
+}
+
+fn uppercase_sequence(seq: &mut Sequence) {
+    match seq {
+        Sequence::ShellVar(ev) => ev.name.make_ascii_uppercase(),
+        Sequence::Pipeline(p) => uppercase_pipeline(&mut p.inner),
+        Sequence::BooleanList(b) => {
+            uppercase_sequence(&mut b.current);
+            uppercase_sequence(&mut b.next);
+        }
+    }
+}
+
+fn uppercase_pipeline(inner: &mut PipelineInner) {
+    match inner {
+        PipelineInner::Command(c) => {
+            if let CommandInner::Subshell(sub) = &mut c.inner {
+                uppercase_var_names(sub);
+            }
+        }
+        PipelineInner::PipeSequence(ps) => {
+            if let CommandInner::Subshell(sub) = &mut ps.current.inner {
+                uppercase_var_names(sub);
+            }
+            uppercase_pipeline(&mut ps.next);
+        }
+    }
 }
 
 fn literal_word_text(word: &parser::Word) -> Option<String> {
@@ -1001,6 +1065,7 @@ fn build_custom_commands(
     map.insert("rm".to_string(), Rc::new(GuardedRmCommand { ctx: ctx.clone() }));
     map.insert("cp".to_string(), Rc::new(GuardedCpCommand { ctx: ctx.clone() }));
     map.insert("mv".to_string(), Rc::new(GuardedMvCommand { ctx: ctx.clone() }));
+    map.insert("unset".to_string(), Rc::new(WindowsUnsetCommand { stats: ctx.stats.clone() }));
     if let Some(ref root_dir) = ctx.root {
         map.insert("cd".to_string(), Rc::new(GuardedCdCommand { stats: ctx.stats.clone(), root: root_dir.clone() }));
     }
@@ -1023,6 +1088,51 @@ fn build_custom_commands(
         }
     }
     map
+}
+
+struct WindowsUnsetCommand {
+    stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for WindowsUnsetCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        let mut after_dashdash = false;
+        let mut names = Vec::new();
+        for arg in arg_strings(&context.args) {
+            if !after_dashdash && arg == "--" {
+                after_dashdash = true;
+                continue;
+            }
+            if !after_dashdash && arg.starts_with('-') && arg.len() > 1 {
+                for ch in arg[1..].chars() {
+                    if ch != 'v' {
+                        let _ = context.stderr.write_line(&format!("unset: unsupported flag: -{ch}"));
+                        return Box::pin(futures::future::ready(ExecuteResult::Continue(
+                            1,
+                            Vec::new(),
+                            Vec::new(),
+                        )));
+                    }
+                }
+                continue;
+            }
+            names.push(arg);
+        }
+        let mut changes = Vec::new();
+        for name in names {
+            let upper = name.to_ascii_uppercase();
+            changes.push(EnvChange::UnsetVar(OsString::from(&upper)));
+            if upper != name {
+                changes.push(EnvChange::UnsetVar(OsString::from(&name)));
+            }
+        }
+        Box::pin(futures::future::ready(ExecuteResult::Continue(
+            0,
+            changes,
+            Vec::new(),
+        )))
+    }
 }
 
 async fn write_pipes_async(
@@ -1520,13 +1630,20 @@ async fn run_command_with_root_and_env(
     }
 
     let normalized_cmd = preprocess_command(cmd);
-    let list = parser::parse(&normalized_cmd)
+    let mut list = parser::parse(&normalized_cmd)
         .map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
 
     let mut ast_info = AstWalkInfo::default();
+    if let Some(extra) = extra_env {
+        ast_info.extra_env_upper = extra
+            .keys()
+            .map(|k| k.to_string_lossy().to_ascii_uppercase())
+            .collect();
+    }
     if let Err(msg) = collect_ast_commands(&list, &resolved_cwd, root_owned.as_deref(), &mut ast_info) {
         return Ok(quick_error_output(start, &msg, 1));
     }
+    uppercase_var_names(&mut list);
 
     let stats = Arc::new(ExecStats::default());
     if ast_info.has_builtin {
@@ -7923,6 +8040,62 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn lowercase_shell_vars_and_unset_work_on_windows() {
+        for (cmd, want) in [
+            ("d=build; echo rm -rf $d/x", "rm -rf build/x"),
+            ("x=$(echo hi); echo $x", "hi"),
+            ("a=1 && b=$a || b=2; echo $b", "1"),
+            ("(n=sub; echo $n)", "sub"),
+            ("v=1; unset v; echo [$v]", "[]"),
+            ("v=1; unset -v v; echo [$v]", "[]"),
+            ("k=v; v=1; unset $k; echo [$v]", "[]"),
+            ("v=1; UNSET v; echo [$v]", "[]"),
+            ("v=1; echo $(unset v; echo [$v])", "[]"),
+        ] {
+            let out = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(out.stdout.trim_end(), want, "{cmd}: {}", out.stderr);
+        }
+
+        for cmd in ["path=src; echo $path", "pwd=C:/Windows; pwd"] {
+            let out = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(out.exit_code, 1, "{cmd}: {}", out.stdout);
+            assert!(out.stderr.contains("collides with"), "{cmd}: {}", out.stderr);
+        }
+
+        let sub = run_command("echo $(q=1; echo $q)", None, None).await.unwrap();
+        assert_eq!(sub.exit_code, 1);
+        assert!(sub.stderr.contains("inside $(...)"), "{}", sub.stderr);
+
+        // Collision check also protects run_batch-injected $OUT_<id>
+        let batch = run_batch(
+            vec![
+                BatchJob {
+                    id: Some("a".into()),
+                    cmd: "echo ok".into(),
+                    cwd: None,
+                    timeout_ms: None,
+                    after: vec![],
+                    after_any: vec![],
+                },
+                BatchJob {
+                    id: Some("b".into()),
+                    cmd: "out_a=bad; echo $out_a".into(),
+                    cwd: None,
+                    timeout_ms: None,
+                    after: vec!["a".into()],
+                    after_any: vec![],
+                },
+            ],
+            Some(2),
+        )
+        .await;
+        let b_res = batch.results[1].as_ref().unwrap();
+        assert_eq!(b_res.exit_code, 1);
+        assert!(b_res.stderr.contains("collides with"), "{}", b_res.stderr);
     }
 }
 
