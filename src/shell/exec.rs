@@ -2453,9 +2453,11 @@ async fn open_output_redirect_async(
         } else {
             resolve_arg_path(&cwd, &raw_path)
         };
-        if let Some(ref r) = root {
-            check_path_within_root_access(r, &resolved, PathAccess::Write)?;
-        }
+        let resolved = if let Some(ref r) = root {
+            check_path_within_root_access(r, &resolved, PathAccess::Write)?
+        } else {
+            resolved
+        };
         workspace_cache::global().invalidate_file_mutation(&resolved, true);
         let f = std::fs::OpenOptions::new()
             .write(true)

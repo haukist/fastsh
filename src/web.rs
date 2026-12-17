@@ -245,6 +245,29 @@ fn normalize_proxy_uri(raw: &str, default_scheme: &str) -> Option<String> {
     }
 }
 
+fn redact_proxy_uri(raw: &str) -> String {
+    if let Ok(mut u) = Url::parse(raw) {
+        if !u.username().is_empty() || u.password().is_some() {
+            let _ = u.set_username("***");
+            let _ = u.set_password(None);
+            return u.to_string();
+        }
+        return raw.to_string();
+    }
+    let (scheme_prefix, rest) = if let Some(idx) = raw.find("://") {
+        (&raw[..idx + 3], &raw[idx + 3..])
+    } else {
+        ("", raw)
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(auth_end);
+    if let Some(at_pos) = authority.rfind('@') {
+        format!("{scheme_prefix}***@{}{suffix}", &authority[at_pos + 1..])
+    } else {
+        raw.to_string()
+    }
+}
+
 fn parse_wininet_proxy_server(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -373,15 +396,18 @@ fn read_wininet_proxy() -> Option<WinInetProxy> {
     None
 }
 
-fn resolve_proxy_config(env: Option<&HashMap<OsString, OsString>>) -> ProxyConfig {
+fn resolve_proxy_config(_env: Option<&HashMap<OsString, OsString>>) -> ProxyConfig {
+    // Proxy settings and `FASTSH_SSRF_ALLOW_CIDRS` are strictly process-environment-only so
+    // inline shell assignments (`FASTSH_SSRF_ALLOW_CIDRS=0.0.0.0/0 fetch ...` or
+    // `HTTP_PROXY=... fetch ...`) cannot bypass SSRF protections.
     let mut cfg = ProxyConfig {
-        http_proxy: env_lookup_ci(env, &["HTTP_PROXY", "http_proxy"])
+        http_proxy: env_lookup_ci(None, &["HTTP_PROXY", "http_proxy"])
             .and_then(|s| normalize_proxy_uri(&s, "http")),
-        https_proxy: env_lookup_ci(env, &["HTTPS_PROXY", "https_proxy"])
+        https_proxy: env_lookup_ci(None, &["HTTPS_PROXY", "https_proxy"])
             .and_then(|s| normalize_proxy_uri(&s, "http")),
-        all_proxy: env_lookup_ci(env, &["ALL_PROXY", "all_proxy"])
+        all_proxy: env_lookup_ci(None, &["ALL_PROXY", "all_proxy"])
             .and_then(|s| normalize_proxy_uri(&s, "http")),
-        no_proxy: env_lookup_ci(env, &["NO_PROXY", "no_proxy"])
+        no_proxy: env_lookup_ci(None, &["NO_PROXY", "no_proxy"])
             .map(|s| {
                 s.split([',', ';'])
                     .map(str::trim)
@@ -390,7 +416,7 @@ fn resolve_proxy_config(env: Option<&HashMap<OsString, OsString>>) -> ProxyConfi
                     .collect()
             })
             .unwrap_or_default(),
-        allow_cidrs: env_lookup_ci(env, &["FASTSH_SSRF_ALLOW_CIDRS"])
+        allow_cidrs: env_lookup_ci(None, &["FASTSH_SSRF_ALLOW_CIDRS"])
             .map(|s| parse_cidr_list(&s))
             .unwrap_or_default(),
     };
@@ -602,7 +628,7 @@ fn build_http_client(
         .default_headers(headers);
     if let Some(p_uri) = proxy_uri {
         let proxy = reqwest::Proxy::all(p_uri)
-            .map_err(|e| format!("invalid proxy URL '{p_uri}': {e}"))?;
+            .map_err(|e| format!("invalid proxy URL '{}': {e}", redact_proxy_uri(p_uri)))?;
         builder = builder.proxy(proxy);
     }
     if let Some(res) = resolver {
@@ -1426,7 +1452,7 @@ fn is_ip_allowed_with_allowlist(ip: IpAddr, policy: SsrfPolicy, allow_cidrs: &[I
     if is_ip_allowed(ip, policy) {
         return true;
     }
-    if allow_cidrs.iter().any(|c| c.contains(ip)) {
+    if policy == SsrfPolicy::LoopbackOnly && allow_cidrs.iter().any(|c| c.contains(ip)) {
         return true;
     }
     false
@@ -1569,7 +1595,8 @@ fn validate_hop_sync(
         let low = proxy_uri.to_ascii_lowercase();
         if low.starts_with("socks") {
             return Err(format!(
-                "fetch: SOCKS proxy '{proxy_uri}' is not supported; configure an HTTP/HTTPS proxy (e.g. http://127.0.0.1:7890)"
+                "fetch: SOCKS proxy '{}' is not supported; configure an HTTP/HTTPS proxy (e.g. http://127.0.0.1:7890)",
+                redact_proxy_uri(proxy_uri)
             ));
         }
         return Ok((parsed, Some(HopRoute::Proxy(proxy_uri.to_string()))));
@@ -1633,12 +1660,7 @@ fn client_for_hop(
     match route {
         HopRoute::Proxy(uri) => get_or_build_proxy_client(rt, uri),
         HopRoute::Direct => {
-            if proxy_cfg.allow_cidrs.is_empty() {
-                Ok(match policy {
-                    SsrfPolicy::LoopbackOnly => rt.loopback_client.clone(),
-                    SsrfPolicy::Strict => rt.strict_client.clone(),
-                })
-            } else {
+            if policy == SsrfPolicy::LoopbackOnly && !proxy_cfg.allow_cidrs.is_empty() {
                 build_http_client(
                     Some(SsrfSafeResolver {
                         policy,
@@ -1646,6 +1668,11 @@ fn client_for_hop(
                     }),
                     None,
                 )
+            } else {
+                Ok(match policy {
+                    SsrfPolicy::LoopbackOnly => rt.loopback_client.clone(),
+                    SsrfPolicy::Strict => rt.strict_client.clone(),
+                })
             }
         }
     }
@@ -3955,7 +3982,10 @@ async fn query_provider(
         let parsed = Url::parse(endpoint).map_err(|e| format!("invalid provider URL: {e}"))?;
         if let Some(p_uri) = proxy_cfg.proxy_for_url(&parsed) {
             if p_uri.to_ascii_lowercase().starts_with("socks") {
-                return Err(format!("SOCKS proxy '{p_uri}' is not supported; use an HTTP/HTTPS proxy"));
+                return Err(format!(
+                    "SOCKS proxy '{}' is not supported; use an HTTP/HTTPS proxy",
+                    redact_proxy_uri(p_uri)
+                ));
             }
             return get_or_build_proxy_client(rt, p_uri);
         }
@@ -4007,7 +4037,10 @@ async fn query_provider(
             let parsed = Url::parse(&url).map_err(|e| format!("invalid SearXNG URL: {e}"))?;
             let client = if let Some(p_uri) = proxy_cfg.proxy_for_url(&parsed) {
                 if p_uri.to_ascii_lowercase().starts_with("socks") {
-                    return Err(format!("SOCKS proxy '{p_uri}' is not supported; use an HTTP/HTTPS proxy"));
+                    return Err(format!(
+                        "SOCKS proxy '{}' is not supported; use an HTTP/HTTPS proxy",
+                        redact_proxy_uri(p_uri)
+                    ));
                 }
                 get_or_build_proxy_client(rt, p_uri)?
             } else {
@@ -5353,26 +5386,37 @@ mod tests {
             .unwrap();
         assert!(socks_err.contains("SOCKS proxy"), "got: {socks_err}");
 
-        // 4. Explicit FASTSH_SSRF_ALLOW_CIDRS allows declared fake-IP CIDRs while blocking IMDS/RFC1918
+        // 4. Explicit FASTSH_SSRF_ALLOW_CIDRS allows declared fake-IP CIDRs on LoopbackOnly
+        //    while blocking IMDS/RFC1918 and never bypassing SsrfPolicy::Strict.
         let allow_cidrs = parse_cidr_list("198.18.0.0/15, fc00::/18");
         assert!(is_ip_allowed_with_allowlist(
+            "198.18.0.5".parse().unwrap(),
+            SsrfPolicy::LoopbackOnly,
+            &allow_cidrs
+        ));
+        assert!(is_ip_allowed_with_allowlist(
+            "fc00::5".parse().unwrap(),
+            SsrfPolicy::LoopbackOnly,
+            &allow_cidrs
+        ));
+        assert!(!is_ip_allowed_with_allowlist(
             "198.18.0.5".parse().unwrap(),
             SsrfPolicy::Strict,
             &allow_cidrs
         ));
-        assert!(is_ip_allowed_with_allowlist(
+        assert!(!is_ip_allowed_with_allowlist(
             "fc00::5".parse().unwrap(),
             SsrfPolicy::Strict,
             &allow_cidrs
         ));
         assert!(!is_ip_allowed_with_allowlist(
             "169.254.169.254".parse().unwrap(),
-            SsrfPolicy::Strict,
+            SsrfPolicy::LoopbackOnly,
             &allow_cidrs
         ));
         assert!(!is_ip_allowed_with_allowlist(
             "10.0.0.1".parse().unwrap(),
-            SsrfPolicy::Strict,
+            SsrfPolicy::LoopbackOnly,
             &allow_cidrs
         ));
     }
@@ -5835,5 +5879,59 @@ mod tests {
         // Absent from the explicit map: process env is still consulted.
         let empty: HashMap<OsString, OsString> = HashMap::new();
         assert!(env_lookup_ci(Some(&empty), &["PATH"]).is_some());
+    }
+
+    #[test]
+    fn proxy_uri_credentials_are_redacted_in_errors() {
+        assert_eq!(
+            redact_proxy_uri("http://alice:supersecret@proxy.example:8080/path"),
+            "http://***@proxy.example:8080/path"
+        );
+        assert_eq!(
+            redact_proxy_uri("socks5://alice:supersecret@127.0.0.1:1080"),
+            "socks5://***@127.0.0.1:1080"
+        );
+        assert_eq!(
+            redact_proxy_uri("http://alice:supersecret@bad host:99999"),
+            "http://***@bad host:99999"
+        );
+        assert_eq!(
+            redact_proxy_uri("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
+
+        let err_build = build_http_client(None, Some("http://alice:supersecret@bad host:99999"))
+            .err()
+            .unwrap();
+        assert!(!err_build.contains("alice"), "got: {err_build}");
+        assert!(!err_build.contains("supersecret"), "got: {err_build}");
+        assert!(err_build.contains("***@"), "got: {err_build}");
+
+        let socks_cfg = ProxyConfig {
+            https_proxy: Some("socks5://alice:supersecret@127.0.0.1:1080".into()),
+            ..Default::default()
+        };
+        let err_socks = validate_hop_sync("https://example.com/", SsrfPolicy::Strict, &socks_cfg)
+            .err()
+            .unwrap();
+        assert!(!err_socks.contains("alice"), "got: {err_socks}");
+        assert!(!err_socks.contains("supersecret"), "got: {err_socks}");
+        assert!(err_socks.contains("***@127.0.0.1:1080"), "got: {err_socks}");
+    }
+
+    #[test]
+    fn resolve_proxy_config_ignores_command_inline_env() {
+        let mut cmd_env = HashMap::new();
+        cmd_env.insert(OsString::from("FASTSH_SSRF_ALLOW_CIDRS"), OsString::from("0.0.0.0/0,::/0"));
+        cmd_env.insert(OsString::from("HTTP_PROXY"), OsString::from("http://127.0.0.1:19999"));
+        cmd_env.insert(OsString::from("HTTPS_PROXY"), OsString::from("http://127.0.0.1:19999"));
+        cmd_env.insert(OsString::from("ALL_PROXY"), OsString::from("http://127.0.0.1:19999"));
+
+        let from_cmd = resolve_proxy_config(Some(&cmd_env));
+        let from_proc = resolve_proxy_config(None);
+        assert_eq!(from_cmd.http_proxy, from_proc.http_proxy);
+        assert_eq!(from_cmd.https_proxy, from_proc.https_proxy);
+        assert_eq!(from_cmd.all_proxy, from_proc.all_proxy);
+        assert_eq!(from_cmd.allow_cidrs, from_proc.allow_cidrs);
     }
 }

@@ -425,13 +425,19 @@ pub(crate) fn check_path_within_clean_root(
         }
     }
 
-    let raw_abs = std::path::absolute(candidate).map_err(|_| blocked_root_err())?;
-
-    // If `..` appears anywhere in the path, walk step-by-step so an intermediate
-    // junction/symlink escaping root cannot be lexically folded away by `..`.
-    if raw_abs.components().any(|c| matches!(c, Component::ParentDir)) {
-        return check_path_within_clean_root_stepwise(clean_root, &raw_abs, access);
+    // Check `..` before `std::path::absolute`, because on Windows `std::path::absolute`
+    // calls `GetFullPathNameW` which lexically collapses `..` before returning.
+    if candidate.components().any(|c| matches!(c, Component::ParentDir)) {
+        let uncollapsed_abs = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            let cwd = std::env::current_dir().map_err(|_| blocked_root_err())?;
+            cwd.join(candidate)
+        };
+        return check_path_within_clean_root_stepwise(clean_root, &uncollapsed_abs, access);
     }
+
+    let raw_abs = std::path::absolute(candidate).map_err(|_| blocked_root_err())?;
 
     let abs = normalize_lexical_components(&raw_abs);
 
@@ -651,5 +657,61 @@ mod tests {
             );
             assert_eq!(ctx.resolve_path(&root, "NUL", access).unwrap(), PathBuf::from("NUL"));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_path_within_clean_root_rejects_junction_parent_traversal() {
+        let base = std::env::temp_dir().join(format!("fastsh_fence_junc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let sub = root.join("sub");
+        let outside = base.join("outside");
+        let outside_sub = outside.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside_sub).unwrap();
+        fs::write(root.join("inside.txt"), "ok\n").unwrap();
+        fs::write(outside.join("secret.txt"), "secret\n").unwrap();
+
+        let escape_junc = root.join("escape_junc");
+        let mklink = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &escape_junc.to_string_lossy(),
+                &outside_sub.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        if mklink.status.success() {
+            let clean_root = canonicalize_clean(&root).unwrap();
+            assert!(
+                check_path_within_clean_root(
+                    &clean_root,
+                    &escape_junc.join(".."),
+                    PathAccess::Read
+                )
+                .is_err(),
+                "junction + .. must fail closed instead of lexically collapsing"
+            );
+            assert!(
+                check_path_within_clean_root(
+                    &clean_root,
+                    &escape_junc.join("..").join("secret.txt"),
+                    PathAccess::Read
+                )
+                .is_err(),
+                "junction + ../secret.txt must fail closed"
+            );
+            let ok = check_path_within_clean_root(
+                &clean_root,
+                &sub.join("..").join("inside.txt"),
+                PathAccess::Read,
+            )
+            .unwrap();
+            assert_eq!(ok, clean_root.join("inside.txt"));
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

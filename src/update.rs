@@ -57,7 +57,7 @@ fn current_asset_name() -> Result<&'static str, String> {
 }
 
 fn is_pinned_github_url(url: &Url) -> bool {
-    if url.scheme() != "https" {
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
         return false;
     }
     let Some(host) = url.host_str() else {
@@ -531,6 +531,12 @@ mod tests {
         ));
         assert!(!is_pinned_github_url(
             &Url::parse("https://evil.example.com/fastsh.exe").unwrap()
+        ));
+        assert!(!is_pinned_github_url(
+            &Url::parse("https://github.com:8443/QwinkleTee/fastsh/releases").unwrap()
+        ));
+        assert!(is_pinned_github_url(
+            &Url::parse("https://github.com:443/QwinkleTee/fastsh/releases").unwrap()
         ));
 
         let sha_good = "a".repeat(64);
