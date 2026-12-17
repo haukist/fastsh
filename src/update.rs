@@ -266,7 +266,7 @@ async fn pinned_get(url_str: &str, accept: &str, send_auth: bool) -> Result<reqw
                 cur_url.as_str()
             ));
         }
-        let (_, client) = web::client_for_strict_url(cur_url.as_str(), None).await?;
+        let (_, client) = web::client_for_strict_url(cur_url.as_str()).await?;
         let mut req = client
             .get(cur_url.clone())
             .header(ACCEPT, accept)

@@ -411,7 +411,9 @@ pub(super) fn blocked_root_path_err(operand: &str, root: &Path) -> String {
 /// Fail-closed root containment check when `clean_root` is already canonicalized.
 /// Uses a single-syscall `canonicalize_clean` fast path whenever the path contains
 /// no `..` components, falling back to eager step-by-step canonicalization when `..`
-/// is present so `escape_junction/..` still fails closed.
+/// is present so `escape_junction/..` still fails closed. Relative candidates (if any
+/// are passed directly) are anchored to `std::env::current_dir()`, though `ExecCtx::resolve_path`
+/// pre-resolves relative operands against the command's `cwd`.
 pub(crate) fn check_path_within_clean_root(
     clean_root: &Path,
     candidate: &Path,
@@ -662,8 +664,16 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn check_path_within_clean_root_rejects_junction_parent_traversal() {
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
         let base = std::env::temp_dir().join(format!("fastsh_fence_junc_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
+        let _cleanup = CleanupDir(base.clone());
         let root = base.join("root");
         let sub = root.join("sub");
         let outside = base.join("outside");
@@ -683,35 +693,34 @@ mod tests {
                 &outside_sub.to_string_lossy(),
             ])
             .output()
-            .unwrap();
-        if mklink.status.success() {
-            let clean_root = canonicalize_clean(&root).unwrap();
+            .expect("failed to invoke cmd /c mklink /J");
+        assert!(
+            mklink.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&mklink.stderr)
+        );
+        let clean_root = canonicalize_clean(&root).unwrap();
+        for access in [PathAccess::Read, PathAccess::Write] {
             assert!(
-                check_path_within_clean_root(
-                    &clean_root,
-                    &escape_junc.join(".."),
-                    PathAccess::Read
-                )
-                .is_err(),
-                "junction + .. must fail closed instead of lexically collapsing"
+                check_path_within_clean_root(&clean_root, &escape_junc.join(".."), access).is_err(),
+                "junction + .. must fail closed ({access:?})"
             );
             assert!(
                 check_path_within_clean_root(
                     &clean_root,
                     &escape_junc.join("..").join("secret.txt"),
-                    PathAccess::Read
+                    access
                 )
                 .is_err(),
-                "junction + ../secret.txt must fail closed"
+                "junction + ../secret.txt must fail closed ({access:?})"
             );
-            let ok = check_path_within_clean_root(
-                &clean_root,
-                &sub.join("..").join("inside.txt"),
-                PathAccess::Read,
-            )
-            .unwrap();
-            assert_eq!(ok, clean_root.join("inside.txt"));
         }
-        let _ = fs::remove_dir_all(&base);
+        let ok = check_path_within_clean_root(
+            &clean_root,
+            &sub.join("..").join("inside.txt"),
+            PathAccess::Read,
+        )
+        .unwrap();
+        assert_eq!(ok, clean_root.join("inside.txt"));
     }
 }

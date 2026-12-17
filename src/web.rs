@@ -396,7 +396,7 @@ fn read_wininet_proxy() -> Option<WinInetProxy> {
     None
 }
 
-fn resolve_proxy_config(_env: Option<&HashMap<OsString, OsString>>) -> ProxyConfig {
+fn resolve_proxy_config() -> ProxyConfig {
     // Proxy settings and `FASTSH_SSRF_ALLOW_CIDRS` are strictly process-environment-only so
     // inline shell assignments (`FASTSH_SSRF_ALLOW_CIDRS=0.0.0.0/0 fetch ...` or
     // `HTTP_PROXY=... fetch ...`) cannot bypass SSRF protections.
@@ -550,11 +550,7 @@ impl reqwest::dns::Resolve for SsrfSafeResolver {
             }
             for addr in &addrs {
                 if !is_ip_allowed_with_allowlist(addr.ip(), policy, &allow_cidrs) {
-                    let hint = if is_fake_ip_candidate(addr.ip()) {
-                        " (hint: if using a TUN/fake-IP proxy, set HTTP_PROXY/HTTPS_PROXY or FASTSH_SSRF_ALLOW_CIDRS=198.18.0.0/15)"
-                    } else {
-                        ""
-                    };
+                    let hint = fake_ip_hint(addr.ip(), policy);
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!(
@@ -1448,14 +1444,21 @@ pub struct FetchResult {
     pub from_cache: bool,
 }
 
+fn fake_ip_hint(ip: IpAddr, policy: SsrfPolicy) -> &'static str {
+    if !is_fake_ip_candidate(ip) {
+        return "";
+    }
+    match policy {
+        SsrfPolicy::LoopbackOnly => {
+            " (hint: if using a TUN/fake-IP proxy, set HTTP_PROXY/HTTPS_PROXY or FASTSH_SSRF_ALLOW_CIDRS=198.18.0.0/15)"
+        }
+        SsrfPolicy::Strict => " (hint: if using a TUN/fake-IP proxy, set HTTP_PROXY/HTTPS_PROXY)",
+    }
+}
+
 fn is_ip_allowed_with_allowlist(ip: IpAddr, policy: SsrfPolicy, allow_cidrs: &[IpCidr]) -> bool {
-    if is_ip_allowed(ip, policy) {
-        return true;
-    }
-    if policy == SsrfPolicy::LoopbackOnly && allow_cidrs.iter().any(|c| c.contains(ip)) {
-        return true;
-    }
-    false
+    is_ip_allowed(ip, policy)
+        || (policy == SsrfPolicy::LoopbackOnly && allow_cidrs.iter().any(|c| c.contains(ip)))
 }
 
 fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
@@ -1637,11 +1640,7 @@ async fn validate_hop_and_route(
     }
     for addr in addrs {
         if !is_ip_allowed_with_allowlist(addr.ip(), policy, &proxy_cfg.allow_cidrs) {
-            let hint = if is_fake_ip_candidate(addr.ip()) {
-                " (hint: if using a TUN/fake-IP proxy, set HTTP_PROXY/HTTPS_PROXY or FASTSH_SSRF_ALLOW_CIDRS=198.18.0.0/15)"
-            } else {
-                ""
-            };
+            let hint = fake_ip_hint(addr.ip(), policy);
             return Err(format!(
                 "[blocked by SSRF guard: host '{host_str}' resolves to disallowed IP '{}'{hint}]",
                 addr.ip()
@@ -1678,14 +1677,12 @@ fn client_for_hop(
     }
 }
 
-/// Validates a strict public URL (honoring live env + WinINET proxies & `FASTSH_SSRF_ALLOW_CIDRS`)
-/// and returns the matching `reqwest::Client`. Used by `websearch` providers and `fastsh update`.
-pub(crate) async fn client_for_strict_url(
-    url_str: &str,
-    env: Option<&HashMap<OsString, OsString>>,
-) -> Result<(Url, Client), String> {
+/// Validates a strict public URL (honoring process-env + WinINET proxies; `FASTSH_SSRF_ALLOW_CIDRS`
+/// is intentionally never applied under `SsrfPolicy::Strict`) and returns the matching `reqwest::Client`.
+/// Used by `websearch` providers and `fastsh update`.
+pub(crate) async fn client_for_strict_url(url_str: &str) -> Result<(Url, Client), String> {
     let rt = web_runtime()?;
-    let proxy_cfg = resolve_proxy_config(env);
+    let proxy_cfg = resolve_proxy_config();
     let (url, route) = validate_hop_and_route(url_str, SsrfPolicy::Strict, &proxy_cfg).await?;
     let client = client_for_hop(rt, SsrfPolicy::Strict, &route, &proxy_cfg)?;
     Ok((url, client))
@@ -1790,20 +1787,11 @@ fn arxiv_pdf_hint(url: &Url, mime: &str) -> String {
 
 #[cfg(test)]
 pub async fn fetch_url(opts: FetchOptions) -> FetchResult {
-    fetch_url_internal(opts, true, true, None, None).await
+    fetch_url_internal(opts, true, true, None).await
 }
 
-#[allow(dead_code)]
 pub async fn fetch_url_with_root(opts: FetchOptions, root: Option<&Path>) -> FetchResult {
-    fetch_url_internal(opts, true, true, root, None).await
-}
-
-pub async fn fetch_url_with_root_env(
-    opts: FetchOptions,
-    root: Option<&Path>,
-    env: Option<&HashMap<OsString, OsString>>,
-) -> FetchResult {
-    fetch_url_internal(opts, true, true, root, env).await
+    fetch_url_internal(opts, true, true, root).await
 }
 
 async fn fetch_url_internal(
@@ -1811,7 +1799,6 @@ async fn fetch_url_internal(
     allow_local_initial: bool,
     allow_long_url_in_hints: bool,
     root: Option<&Path>,
-    env: Option<&HashMap<OsString, OsString>>,
 ) -> FetchResult {
     let start = Instant::now();
     let rt = match web_runtime() {
@@ -1834,7 +1821,7 @@ async fn fetch_url_internal(
         );
     }
 
-    let proxy_cfg = resolve_proxy_config(env);
+    let proxy_cfg = resolve_proxy_config();
     let initial_policy = if allow_local_initial {
         SsrfPolicy::LoopbackOnly
     } else {
@@ -3821,7 +3808,7 @@ pub async fn run_websearch_with_env(
     let limit = opts.limit.clamp(1, 20);
     let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TOTAL_TIMEOUT_MS).max(200));
 
-    let hits = match query_provider(rt, &provider, &opts.query, limit, timeout, env).await {
+    let hits = match query_provider(rt, &provider, &opts.query, limit, timeout).await {
         Ok(h) => h,
         Err(e) => {
             return SearchOutcome {
@@ -3886,7 +3873,6 @@ pub async fn run_websearch_with_env(
             false,
             false,
             None,
-            Some(env),
         )
     });
     let fetched = join_all(futs).await;
@@ -3975,9 +3961,8 @@ async fn query_provider(
     query: &str,
     limit: usize,
     timeout: Duration,
-    env: &HashMap<OsString, OsString>,
 ) -> Result<Vec<SearchHit>, String> {
-    let proxy_cfg = resolve_proxy_config(Some(env));
+    let proxy_cfg = resolve_proxy_config();
     let client_for = |endpoint: &str, policy: SsrfPolicy| -> Result<Client, String> {
         let parsed = Url::parse(endpoint).map_err(|e| format!("invalid provider URL: {e}"))?;
         if let Some(p_uri) = proxy_cfg.proxy_for_url(&parsed) {
@@ -5896,6 +5881,19 @@ mod tests {
             "http://***@bad host:99999"
         );
         assert_eq!(
+            redact_proxy_uri("http://:supersecret@proxy.example:8080"),
+            "http://***@proxy.example:8080/"
+        );
+        assert_eq!(
+            redact_proxy_uri("http://alice:p@ss@proxy.example:8080"),
+            "http://***@proxy.example:8080/"
+        );
+        assert_eq!(
+            redact_proxy_uri("http://alice:pw@[::1]:8080"),
+            "http://***@[::1]:8080/"
+        );
+        assert_eq!(redact_proxy_uri(""), "");
+        assert_eq!(
             redact_proxy_uri("http://127.0.0.1:7890"),
             "http://127.0.0.1:7890"
         );
@@ -5920,18 +5918,12 @@ mod tests {
     }
 
     #[test]
-    fn resolve_proxy_config_ignores_command_inline_env() {
-        let mut cmd_env = HashMap::new();
-        cmd_env.insert(OsString::from("FASTSH_SSRF_ALLOW_CIDRS"), OsString::from("0.0.0.0/0,::/0"));
-        cmd_env.insert(OsString::from("HTTP_PROXY"), OsString::from("http://127.0.0.1:19999"));
-        cmd_env.insert(OsString::from("HTTPS_PROXY"), OsString::from("http://127.0.0.1:19999"));
-        cmd_env.insert(OsString::from("ALL_PROXY"), OsString::from("http://127.0.0.1:19999"));
-
-        let from_cmd = resolve_proxy_config(Some(&cmd_env));
-        let from_proc = resolve_proxy_config(None);
-        assert_eq!(from_cmd.http_proxy, from_proc.http_proxy);
-        assert_eq!(from_cmd.https_proxy, from_proc.https_proxy);
-        assert_eq!(from_cmd.all_proxy, from_proc.all_proxy);
-        assert_eq!(from_cmd.allow_cidrs, from_proc.allow_cidrs);
+    fn fake_ip_hint_only_suggests_allow_cidrs_on_loopback_policy() {
+        let fake_ip: IpAddr = "198.18.0.1".parse().unwrap();
+        let loop_hint = fake_ip_hint(fake_ip, SsrfPolicy::LoopbackOnly);
+        assert!(loop_hint.contains("FASTSH_SSRF_ALLOW_CIDRS"), "{loop_hint}");
+        let strict_hint = fake_ip_hint(fake_ip, SsrfPolicy::Strict);
+        assert!(strict_hint.contains("HTTP_PROXY/HTTPS_PROXY"), "{strict_hint}");
+        assert!(!strict_hint.contains("FASTSH_SSRF_ALLOW_CIDRS"), "{strict_hint}");
     }
 }
