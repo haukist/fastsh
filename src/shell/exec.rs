@@ -4831,6 +4831,23 @@ pub async fn run_cli_command_with_root_and_stdin(
     .await
 }
 
+async fn forwarded_cli_stdin_async(mode: CliStdinMode) -> Option<ShellPipeReader> {
+    if mode == CliStdinMode::Disabled {
+        return None;
+    }
+    if tokio::runtime::Handle::try_current().is_ok() {
+        match tokio::task::spawn_blocking(move || forwarded_cli_stdin(mode)).await {
+            Ok(reader) => reader,
+            Err(e) => {
+                eprintln!("forwarded_cli_stdin task failed: {e}");
+                None
+            }
+        }
+    } else {
+        forwarded_cli_stdin(mode)
+    }
+}
+
 async fn run_cli_command_with_root_str_cwd_and_stdin(
     cmd: &str,
     cwd: Option<&str>,
@@ -4838,6 +4855,7 @@ async fn run_cli_command_with_root_str_cwd_and_stdin(
     timeout_ms: Option<u64>,
     stdin_mode: CliStdinMode,
 ) -> anyhow::Result<RunOutput> {
+    let stdin = forwarded_cli_stdin_async(stdin_mode).await;
     run_command_core(
         cmd,
         cwd,
@@ -4847,7 +4865,7 @@ async fn run_cli_command_with_root_str_cwd_and_stdin(
         Vec::new(),
         None,
         true,
-        forwarded_cli_stdin(stdin_mode),
+        stdin,
     )
     .await
 }
