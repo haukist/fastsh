@@ -2689,12 +2689,24 @@ pub fn hash_op_sig(project: &str, cmd: &str) -> String {
 /// executable command line after `\n`), meaning short-circuit or multi-command evaluation could
 /// make the final syntactic verb NOT be the command that actually exited 1.
 fn has_unquoted_list_operator(cmd: &str) -> bool {
+    fn consume_token(after_newline: &mut bool, saw_cmd_token: &mut bool) -> bool {
+        if *after_newline {
+            if *saw_cmd_token {
+                return true;
+            }
+            *after_newline = false;
+        }
+        *saw_cmd_token = true;
+        false
+    }
+
     let bytes = cmd.as_bytes();
     let mut i = 0;
     let mut in_sq = false;
     let mut in_dq = false;
     let mut saw_cmd_token = false;
     let mut after_newline = false;
+    let mut at_word_start = true;
     while i < bytes.len() {
         let b = bytes[i];
         if in_sq {
@@ -2718,23 +2730,29 @@ fn has_unquoted_list_operator(cmd: &str) -> bool {
         match b {
             b'\'' => {
                 in_sq = true;
-                if after_newline && saw_cmd_token {
+                if consume_token(&mut after_newline, &mut saw_cmd_token) {
                     return true;
                 }
-                saw_cmd_token = true;
+                at_word_start = false;
             }
             b'"' => {
                 in_dq = true;
-                if after_newline && saw_cmd_token {
+                if consume_token(&mut after_newline, &mut saw_cmd_token) {
                     return true;
                 }
-                saw_cmd_token = true;
+                at_word_start = false;
             }
             b'\\' if i + 1 < bytes.len() => {
+                if bytes[i + 1] != b'\n' {
+                    if consume_token(&mut after_newline, &mut saw_cmd_token) {
+                        return true;
+                    }
+                    at_word_start = false;
+                }
                 i += 2;
                 continue;
             }
-            b'#' => {
+            b'#' if at_word_start => {
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
@@ -2743,15 +2761,24 @@ fn has_unquoted_list_operator(cmd: &str) -> bool {
             b';' => return true,
             b'&' if bytes.get(i + 1) == Some(&b'&') => return true,
             b'|' if bytes.get(i + 1) == Some(&b'|') => return true,
-            b'\n' => {
-                after_newline = true;
-            }
-            b' ' | b'\t' | b'\r' => {}
-            _ => {
-                if after_newline && saw_cmd_token {
+            b'|' | b'&' | b'(' | b')' | b'<' | b'>' => {
+                if consume_token(&mut after_newline, &mut saw_cmd_token) {
                     return true;
                 }
-                saw_cmd_token = true;
+                at_word_start = true;
+            }
+            b'\n' => {
+                after_newline = true;
+                at_word_start = true;
+            }
+            b' ' | b'\t' | b'\r' => {
+                at_word_start = true;
+            }
+            _ => {
+                if consume_token(&mut after_newline, &mut saw_cmd_token) {
+                    return true;
+                }
+                at_word_start = false;
             }
         }
         i += 1;
@@ -5605,6 +5632,14 @@ mod tests {
         assert!(!is_command_failure("timeout 30 rg needle src", &no_match));
         assert!(!is_command_failure("env LC_ALL=C grep -q x f", &no_match));
         assert!(!is_command_failure("rg needle src\n# trailing comment", &no_match));
+        assert!(!is_command_failure("\nrg needle src", &no_match));
+        assert!(!is_command_failure("# leading comment\nrg needle src", &no_match));
+        assert!(is_command_failure("rg foo#bar a.txt && false", &no_match));
+        assert!(!is_command_failure("rg foo a.txt # comment && false", &no_match));
+        assert!(is_command_failure("rg 'a#b' f && false", &no_match));
+        assert!(is_command_failure("grep foo a.txt\n\\x", &no_match));
+        assert!(!is_command_failure("rg foo \\\nbar", &no_match));
+        assert!(!has_unquoted_list_operator("rg foo | wc -l"));
         assert!(!is_command_failure("[[ -f missing ]]", &no_match));
         assert!(is_command_failure("timeout 30 cargo test", &no_match));
     }
