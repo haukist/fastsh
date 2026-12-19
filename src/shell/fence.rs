@@ -459,7 +459,8 @@ pub(crate) fn is_std_stream_device(raw: &str) -> bool {
 /// Single validation point for every write operand (shell output redirects, `cp`/`mv`
 /// destinations). In order:
 /// 1. null device → [`ResolvedWriteTarget::NullSink`] or refusal per `null_policy`;
-/// 2. `/dev/stdout` / `/dev/stderr` → the matching stream variant;
+/// 2. `/dev/stdout` / `/dev/stderr` → the matching stream variant, or refusal per
+///    `null_policy`;
 /// 3. Win32 trailing dot/space segments, NTFS alternate data streams and reserved device
 ///    names in the user-supplied path are refused (they write somewhere other than named);
 /// 4. `--root` containment (`root` must already be canonical);
@@ -485,10 +486,20 @@ pub(crate) fn resolve_safe_write_target(
         };
     }
     if is_dev_stdout(raw_path) {
-        return Ok(ResolvedWriteTarget::Stdout);
+        return match null_policy {
+            NullDevicePolicy::AllowSink => Ok(ResolvedWriteTarget::Stdout),
+            NullDevicePolicy::RefuseDestructive => Err(format!(
+                "refusing to use stream device '{raw_path}' as a destination (the source would be lost)"
+            )),
+        };
     }
     if is_dev_stderr(raw_path) {
-        return Ok(ResolvedWriteTarget::Stderr);
+        return match null_policy {
+            NullDevicePolicy::AllowSink => Ok(ResolvedWriteTarget::Stderr),
+            NullDevicePolicy::RefuseDestructive => Err(format!(
+                "refusing to use stream device '{raw_path}' as a destination (the source would be lost)"
+            )),
+        };
     }
     let implies_dir = raw_implies_dir_target(raw_path);
     // `cp f .` / `cp f dir/..` legitimately name directories; only non-directory spellings
@@ -797,6 +808,18 @@ mod tests {
             r("/dev/fd/2", Error, AllowSink),
             Ok(ResolvedWriteTarget::Stderr)
         );
+        assert!(r("/dev/stdout", IntoDir, RefuseDestructive)
+            .unwrap_err()
+            .contains("stream device"));
+        assert!(r("/dev/stderr", IntoDir, RefuseDestructive)
+            .unwrap_err()
+            .contains("stream device"));
+        assert!(r("/dev/fd/1", IntoDir, RefuseDestructive)
+            .unwrap_err()
+            .contains("stream device"));
+        assert!(r("/dev/fd/2", IntoDir, RefuseDestructive)
+            .unwrap_err()
+            .contains("stream device"));
 
         assert_eq!(
             r("sub", Error, AllowSink),
