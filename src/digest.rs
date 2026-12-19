@@ -1307,14 +1307,6 @@ fn find_chunk_breadcrumb(chunks: &[Chunk], line_1based: usize) -> Option<&str> {
 /// sample instead of cutting inside an open fence.
 const FENCE_CLOSE_SLACK: usize = 1_500;
 
-fn line_span_bytes(lines: &[&str], lo: usize, hi: usize) -> usize {
-    if lines.is_empty() || hi < lo || lo >= lines.len() {
-        return 0;
-    }
-    let end = hi.min(lines.len() - 1);
-    lines[lo..=end].iter().map(|l| l.len() + 1).sum()
-}
-
 fn fence_is_closed(text: &str) -> bool {
     let mut ft = FenceTracker::default();
     for line in text.lines() {
@@ -1329,6 +1321,8 @@ fn fence_is_closed(text: &str) -> bool {
 ///   within `min(target_bytes + FENCE_CLOSE_SLACK, hard_cap_bytes)`; otherwise backs `hi` up to
 ///   the line before the fence opener (`open_i - 1`), or returns `None` when the window is
 ///   entirely inside an unclosable fence.
+///
+/// Runs in O(N) time by precomputing line-byte prefix sums and per-line fence-open state.
 fn settle_fence_bounds(
     lines: &[&str],
     mut lo: usize,
@@ -1344,9 +1338,13 @@ fn settle_fence_bounds(
         .saturating_add(FENCE_CLOSE_SLACK)
         .min(hard_cap_bytes);
 
+    let mut prefix = Vec::with_capacity(lines.len() + 1);
+    prefix.push(0usize);
+    let mut fence_open_after: Vec<Option<usize>> = Vec::with_capacity(lines.len());
     let mut ft = FenceTracker::default();
     let mut open_at: Option<usize> = None;
-    for (i, line) in lines.iter().enumerate().take(hi + 1) {
+    for (i, line) in lines.iter().enumerate() {
+        prefix.push(prefix[i].saturating_add(line.len().saturating_add(1)));
         let was_open = ft.closing_fence().is_some();
         ft.feed_line(line);
         let is_open = ft.closing_fence().is_some();
@@ -1355,66 +1353,53 @@ fn settle_fence_bounds(
         } else if was_open && !is_open {
             open_at = None;
         }
-        if i + 1 == lo {
-            lo = open_at.unwrap_or(lo);
-        }
+        fence_open_after.push(open_at);
+    }
+    let span_bytes = |a: usize, b: usize| prefix[b + 1].saturating_sub(prefix[a]);
+
+    if lo > 0 {
+        lo = fence_open_after[lo - 1].unwrap_or(lo);
     }
 
-    if ft.closing_fence().is_none() {
-        while line_span_bytes(lines, lo, hi) > hard_cap_bytes && hi > lo {
+    let Some(open_i) = fence_open_after[hi] else {
+        while span_bytes(lo, hi) > hard_cap_bytes && hi > lo {
             // Do not step `hi` backward into a closed fence.
             hi -= 1;
-            let sub: String = lines[lo..=hi].join("\n");
-            if !fence_is_closed(&sub) {
-                // Step back to before that fence's opener.
-                let mut f2 = FenceTracker::default();
-                let mut inner_open = None;
-                for (k, &l) in lines[lo..=hi].iter().enumerate() {
-                    let w = f2.closing_fence().is_some();
-                    f2.feed_line(l);
-                    let cur = f2.closing_fence().is_some();
-                    if !w && cur {
-                        inner_open = Some(lo + k);
-                    } else if w && !cur {
-                        inner_open = None;
-                    }
-                }
-                match inner_open {
-                    Some(op) if op > lo => hi = op - 1,
-                    _ => return None,
+            if let Some(op) = fence_open_after[hi] {
+                if op > lo {
+                    hi = op - 1;
+                } else {
+                    return None;
                 }
             }
         }
-        return (line_span_bytes(lines, lo, hi) <= hard_cap_bytes).then_some((lo, hi));
-    }
+        return (span_bytes(lo, hi) <= hard_cap_bytes).then_some((lo, hi));
+    };
 
-    let open_i = open_at?;
     if open_i < lo {
         lo = open_i;
     }
-    let mut scan = ft;
     let mut close_at = None;
-    for (j, line) in lines.iter().enumerate().skip(hi + 1) {
-        scan.feed_line(line);
-        if scan.closing_fence().is_none() {
+    for (j, &state) in fence_open_after.iter().enumerate().skip(hi + 1) {
+        if state.is_none() {
             close_at = Some(j);
             break;
         }
-        if line_span_bytes(lines, lo, j) > room {
+        if span_bytes(lo, j) > room {
             break;
         }
     }
-    if close_at.is_some_and(|end| line_span_bytes(lines, lo, end) <= room) {
+    if close_at.is_some_and(|end| span_bytes(lo, end) <= room) {
         return close_at.map(|end| (lo, end));
     }
     if open_i <= lo {
         return None;
     }
     hi = open_i - 1;
-    while line_span_bytes(lines, lo, hi) > hard_cap_bytes && hi > lo {
+    while span_bytes(lo, hi) > hard_cap_bytes && hi > lo {
         hi -= 1;
     }
-    if hi < lo || line_span_bytes(lines, lo, hi) > hard_cap_bytes {
+    if hi < lo || span_bytes(lo, hi) > hard_cap_bytes {
         None
     } else {
         Some((lo, hi))
@@ -4275,5 +4260,34 @@ mod tests {
         let q_out = extract_query_chunks(&full_doc, "tcplistener", 500, Some("md"), 0, &JumpHint::None);
         assert!(q_out.len() <= 500, "{}", q_out.len());
         assert!(fence_is_closed(&q_out), "unclosed fence in query output:\n{q_out}");
+    }
+
+    #[test]
+    fn settle_fence_bounds_backs_off_cleanly_in_linear_time() {
+        let lines = vec![
+            "intro",
+            "```rust",
+            "fn a() {}",
+            "```",
+            "after a",
+            "```rust",
+            "fn b() {}",
+            "```",
+            "tail",
+        ];
+        // Window ends at closed line 8; cap 36 fits 0..=4 while cap 25 skips fence 1..=3.
+        assert_eq!(settle_fence_bounds(&lines, 0, 8, 36, 36), Some((0, 4)));
+        assert_eq!(settle_fence_bounds(&lines, 0, 8, 25, 25), Some((0, 0)));
+        // When `lo` is inside fence 1..=3, it snaps back to opener 1 and includes closer 3.
+        assert_eq!(settle_fence_bounds(&lines, 2, 3, 64, 64), Some((1, 3)));
+        // When opener 1..=3 cannot fit inside `hard_cap_bytes`, return None.
+        assert_eq!(settle_fence_bounds(&lines, 1, 2, 10, 10), None);
+        // When `hi` lands inside fence 5..=7 with slack available, extend to closer 7.
+        assert_eq!(settle_fence_bounds(&lines, 4, 6, 40, 80), Some((4, 7)));
+        // Large closed input stays fast and preserves bounds.
+        let owned: Vec<String> = (0..5_000).map(|i| format!("line {i}")).collect();
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let res = settle_fence_bounds(&refs, 0, refs.len() - 1, 100, 100);
+        assert!(res.is_some());
     }
 }
