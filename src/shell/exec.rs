@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -2556,6 +2556,17 @@ async fn open_output_redirect_async(
     .map_err(|e| format!("redirect open task failed: {e}"))?
 }
 
+const MAX_STDIN_FEEDER_THREADS: usize = 64;
+static ACTIVE_STDIN_FEEDERS: AtomicUsize = AtomicUsize::new(0);
+
+struct StdinFeederGuard;
+
+impl Drop for StdinFeederGuard {
+    fn drop(&mut self) {
+        ACTIVE_STDIN_FEEDERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Feeds `bytes` to a fresh pipe from a detached writer thread and returns the read
 /// end. The writer starts before the command runs and is never awaited, so a body
 /// larger than the pipe buffer cannot deadlock; it stops on the first write error
@@ -2566,9 +2577,18 @@ fn spawn_stdin_feeder(bytes: Vec<u8>, stats: Arc<ExecStats>) -> Result<ShellPipe
         drop(writer);
         return Ok(reader);
     }
+    let prev = ACTIVE_STDIN_FEEDERS.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_STDIN_FEEDER_THREADS {
+        ACTIVE_STDIN_FEEDERS.fetch_sub(1, Ordering::AcqRel);
+        return Err(format!(
+            "heredoc: too many concurrent stdin writers (limit {MAX_STDIN_FEEDER_THREADS})"
+        ));
+    }
+    let guard = StdinFeederGuard;
     std::thread::Builder::new()
         .name("fastsh-heredoc".to_string())
         .spawn(move || {
+            let _guard = guard;
             for chunk in bytes.chunks(64 * 1024) {
                 if stats.abort_flag.load(Ordering::Relaxed) || writer.write_all(chunk).is_err() {
                     break;
