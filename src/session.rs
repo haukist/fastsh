@@ -18,6 +18,16 @@ use crate::workspace_cache;
 
 const MAX_SESSION_BUF_BYTES: usize = 1024 * 1024;
 const STDIN_STALL_MS: u64 = 10_000;
+const MIN_STDIN_STALL_MS: u64 = 100;
+
+/// Stdin write-stall budget after admission succeeds. `Some(0)` keeps the full default so
+/// zero-wait poll callers (`cap_ms == 0` at admission) never spuriously desync healthy pipes.
+fn stdin_stall_timeout(timeout_ms: Option<u64>) -> Duration {
+    Duration::from_millis(match timeout_ms {
+        None | Some(0) => STDIN_STALL_MS,
+        Some(ms) => ms.clamp(MIN_STDIN_STALL_MS, STDIN_STALL_MS),
+    })
+}
 const EOF_DRAIN_GRACE_MS: u64 = 100;
 const MAX_SESSIONS: usize = 32;
 const REGEX_SCAN_OVERLAP_BYTES: usize = 2048;
@@ -1157,8 +1167,7 @@ impl SessionManager {
                 stdin.ensure_writable(id)?;
             }
         }
-        let stall_timeout =
-            Duration::from_millis(timeout_ms.unwrap_or(STDIN_STALL_MS).min(STDIN_STALL_MS));
+        let stall_timeout = stdin_stall_timeout(timeout_ms);
 
         // Fire-and-forget write (no wait_for/wait_ms/timeout_ms): bypass the output consumer
         // queue so a caller can send stdin to wake a concurrently blocked `read(wait_for)`.
@@ -2386,6 +2395,15 @@ mod tests {
             .unwrap();
         assert!(out.contains("EXECUTED 204799"), "{out}");
         mgr.kill(&id).unwrap();
+    }
+
+    #[test]
+    fn stdin_stall_timeout_avoids_zero_ms_spurious_desync() {
+        assert_eq!(stdin_stall_timeout(None), Duration::from_millis(STDIN_STALL_MS));
+        assert_eq!(stdin_stall_timeout(Some(0)), Duration::from_millis(STDIN_STALL_MS));
+        assert_eq!(stdin_stall_timeout(Some(1)), Duration::from_millis(MIN_STDIN_STALL_MS));
+        assert_eq!(stdin_stall_timeout(Some(500)), Duration::from_millis(500));
+        assert_eq!(stdin_stall_timeout(Some(99_999)), Duration::from_millis(STDIN_STALL_MS));
     }
 
     #[test]
