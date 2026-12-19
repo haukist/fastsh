@@ -1019,9 +1019,9 @@ mod msys_args {
             return false;
         };
         if dir.join(MSYS_DLL).is_file() {
-            // Native programs can live next to the DLL, so check that this one imports it.
-            return std::fs::read(program)
-                .is_ok_and(|image| memchr::memmem::find(&image, MSYS_DLL.as_bytes()).is_some());
+            // Native programs can live next to the DLL, so inspect the PE import table
+            // instead of loading the entire binary or matching raw data strings.
+            return pe_imports_dll(program, MSYS_DLL);
         }
         // `<Git>\bin\bash.exe` is a native launcher that forwards its raw command line to
         // `<Git>\usr\bin\bash.exe`.
@@ -1029,6 +1029,141 @@ mod msys_args {
             && dir
                 .parent()
                 .is_some_and(|root| root.join("usr").join("bin").join(MSYS_DLL).is_file())
+    }
+
+    fn read_at(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::Start(offset)).is_ok() && file.read_exact(buf).is_ok()
+    }
+
+    fn u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+        Some(u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?))
+    }
+
+    fn u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+    }
+
+    /// Bounded PE32/PE32+ import-table check that never loads the full image into memory.
+    fn pe_imports_dll(program: &Path, dll_name: &str) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(program) else {
+            return false;
+        };
+        let mut dos = [0u8; 64];
+        if !read_at(&mut file, 0, &mut dos) || &dos[0..2] != b"MZ" {
+            return false;
+        }
+        let Some(pe_off) = u32_le(&dos, 0x3C).map(u64::from) else {
+            return false;
+        };
+        let mut pe_hdr = [0u8; 24];
+        if !read_at(&mut file, pe_off, &mut pe_hdr) || &pe_hdr[0..4] != b"PE\0\0" {
+            return false;
+        }
+        let Some(num_sections) = u16_le(&pe_hdr, 6).map(usize::from) else {
+            return false;
+        };
+        let Some(opt_size) = u16_le(&pe_hdr, 20).map(usize::from) else {
+            return false;
+        };
+        if num_sections == 0 || num_sections > 96 || !(104..=4096).contains(&opt_size) {
+            return false;
+        }
+        let mut opt = vec![0u8; opt_size];
+        let Some(opt_off) = pe_off.checked_add(24) else {
+            return false;
+        };
+        if !read_at(&mut file, opt_off, &mut opt) {
+            return false;
+        }
+        let (num_dirs_off, data_dir_off) = match u16_le(&opt, 0) {
+            Some(0x10B) => (92usize, 96usize),   // PE32
+            Some(0x20B) => (108usize, 112usize), // PE32+
+            _ => return false,
+        };
+        if u32_le(&opt, num_dirs_off).unwrap_or(0) < 2 {
+            return false;
+        }
+        let Some(import_rva) = u32_le(&opt, data_dir_off + 8) else {
+            return false;
+        };
+        if import_rva == 0 {
+            return false;
+        }
+
+        let Some(sec_off) = opt_off.checked_add(opt_size as u64) else {
+            return false;
+        };
+        let mut sec_buf = vec![0u8; num_sections * 40];
+        if !read_at(&mut file, sec_off, &mut sec_buf) {
+            return false;
+        }
+        let mut sections = Vec::with_capacity(num_sections);
+        for chunk in sec_buf.as_chunks::<40>().0 {
+            let Some(vaddr) = u32_le(chunk, 12) else {
+                return false;
+            };
+            let Some(raw_size) = u32_le(chunk, 16) else {
+                return false;
+            };
+            let Some(raw_ptr) = u32_le(chunk, 20) else {
+                return false;
+            };
+            sections.push((vaddr, raw_ptr, raw_size));
+        }
+        let rva_to_off = |rva: u32| -> Option<u64> {
+            for &(vaddr, raw_ptr, raw_size) in &sections {
+                if rva >= vaddr && rva - vaddr < raw_size {
+                    return u64::from(raw_ptr).checked_add(u64::from(rva - vaddr));
+                }
+            }
+            None
+        };
+
+        let Some(desc_base) = rva_to_off(import_rva) else {
+            return false;
+        };
+        // Stop on the NULL terminator descriptor (capped at 512) rather than trusting an
+        // understated `import_size` directory hint.
+        const MAX_IMPORT_DESCS: usize = 512;
+        let mut name_buf = [0u8; 256];
+        for idx in 0..MAX_IMPORT_DESCS {
+            let Some(desc_off) = desc_base.checked_add((idx * 20) as u64) else {
+                return false;
+            };
+            let mut desc = [0u8; 20];
+            if !read_at(&mut file, desc_off, &mut desc) {
+                return false;
+            }
+            if desc == [0u8; 20] {
+                break;
+            }
+            let Some(name_rva) = u32_le(&desc, 12) else {
+                return false;
+            };
+            if name_rva == 0 {
+                break;
+            }
+            let Some(name_off) = rva_to_off(name_rva) else {
+                continue;
+            };
+            if file.seek(SeekFrom::Start(name_off)).is_err() {
+                continue;
+            }
+            let Ok(n) = file.read(&mut name_buf) else {
+                continue;
+            };
+            let Some(end) = name_buf[..n].iter().position(|&b| b == 0) else {
+                continue;
+            };
+            if let Ok(name) = std::str::from_utf8(&name_buf[..end]) {
+                if name.eq_ignore_ascii_case(dll_name) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn is_posix_shell(program: &Path) -> bool {
@@ -1163,6 +1298,96 @@ mod msys_args {
 
         fn os(args: &[&str]) -> Vec<OsString> {
             args.iter().map(OsString::from).collect()
+        }
+
+        fn build_synthetic_pe32_plus(import_dll: Option<&str>, data_tail: &[u8]) -> Vec<u8> {
+            let mut img = vec![0u8; 0x600];
+            img[0..2].copy_from_slice(b"MZ");
+            img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            // PE header at 0x80
+            img[0x80..0x84].copy_from_slice(b"PE\0\0");
+            img[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+            img[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader
+            // PE32+ optional header at 0x98
+            img[0x98..0x9A].copy_from_slice(&0x20Bu16.to_le_bytes());
+            img[0x98 + 108..0x98 + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+            if import_dll.is_some() {
+                // Import directory entry [1] -> RVA 0x1000, size 40
+                img[0x98 + 120..0x98 + 124].copy_from_slice(&0x1000u32.to_le_bytes());
+                img[0x98 + 124..0x98 + 128].copy_from_slice(&40u32.to_le_bytes());
+            }
+            // Section header 0 at 0x188: RVA 0x1000, size 0x400, raw ptr 0x200
+            let sec = 0x188;
+            img[sec + 8..sec + 12].copy_from_slice(&0x400u32.to_le_bytes());
+            img[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+            img[sec + 16..sec + 20].copy_from_slice(&0x400u32.to_le_bytes());
+            img[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+            if let Some(dll) = import_dll {
+                // Descriptor 0 at 0x200 (RVA 0x1000), Name RVA 0x1040 (file off 0x240)
+                img[0x200 + 12..0x200 + 16].copy_from_slice(&0x1040u32.to_le_bytes());
+                let name_bytes = dll.as_bytes();
+                img[0x240..0x240 + name_bytes.len()].copy_from_slice(name_bytes);
+                img[0x240 + name_bytes.len()] = 0;
+            }
+            let tail_off = 0x300;
+            img[tail_off..tail_off + data_tail.len()].copy_from_slice(data_tail);
+            img
+        }
+
+        #[test]
+        fn detect_msys_program_checks_pe_import_table_not_raw_strings() {
+            let dir = std::env::temp_dir().join(format!("fastsh_msys_pe_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(MSYS_DLL), b"").unwrap();
+
+            let real_msys = dir.join("real.exe");
+            std::fs::write(
+                &real_msys,
+                build_synthetic_pe32_plus(Some("msys-2.0.dll"), b""),
+            )
+            .unwrap();
+            let fake_str = dir.join("fake.exe");
+            std::fs::write(
+                &fake_str,
+                build_synthetic_pe32_plus(Some("kernel32.dll"), b"error loading msys-2.0.dll"),
+            )
+            .unwrap();
+            let no_imports = dir.join("none.exe");
+            std::fs::write(
+                &no_imports,
+                build_synthetic_pe32_plus(None, b"msys-2.0.dll"),
+            )
+            .unwrap();
+
+            assert!(detect_msys_program(&real_msys));
+            assert!(!detect_msys_program(&fake_str));
+            assert!(!detect_msys_program(&no_imports));
+
+            // PE32 (0x10B) with MSYS DLL as the 2nd descriptor and understated import_size.
+            let mut pe32 = vec![0u8; 0x600];
+            pe32[0..2].copy_from_slice(b"MZ");
+            pe32[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            pe32[0x80..0x84].copy_from_slice(b"PE\0\0");
+            pe32[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+            pe32[0x94..0x96].copy_from_slice(&0xE0u16.to_le_bytes());
+            pe32[0x98..0x9A].copy_from_slice(&0x10Bu16.to_le_bytes());
+            pe32[0x98 + 92..0x98 + 96].copy_from_slice(&16u32.to_le_bytes());
+            pe32[0x98 + 104..0x98 + 108].copy_from_slice(&0x1000u32.to_le_bytes());
+            pe32[0x98 + 108..0x98 + 112].copy_from_slice(&10u32.to_le_bytes()); // understated
+            let sec = 0x178;
+            pe32[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+            pe32[sec + 16..sec + 20].copy_from_slice(&0x400u32.to_le_bytes());
+            pe32[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+            pe32[0x200 + 12..0x200 + 16].copy_from_slice(&0x1060u32.to_le_bytes());
+            pe32[0x214 + 12..0x214 + 16].copy_from_slice(&0x1080u32.to_le_bytes());
+            pe32[0x260..0x260 + 13].copy_from_slice(b"kernel32.dll\0");
+            pe32[0x280..0x280 + 13].copy_from_slice(b"MSYS-2.0.DLL\0");
+            let pe32_exe = dir.join("pe32.exe");
+            std::fs::write(&pe32_exe, pe32).unwrap();
+            assert!(detect_msys_program(&pe32_exe));
+
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         /// `(bin\bash.exe launcher, usr\bin directory)`, or `None` without Git for Windows.
@@ -1310,10 +1535,13 @@ mod msys_args {
             fs::create_dir_all(&dir).unwrap();
             let exe = dir.join("tool.exe");
             fs::write(dir.join(MSYS_DLL), []).unwrap();
-            fs::write(&exe, MSYS_DLL).unwrap();
+            let msys_img = build_synthetic_pe32_plus(Some(MSYS_DLL), b"");
+            let native_img = build_synthetic_pe32_plus(Some("kernel32.dll"), b"");
+            assert_eq!(msys_img.len(), native_img.len());
+            fs::write(&exe, &msys_img).unwrap();
             assert!(is_msys_program(&exe));
             let modified = exe.metadata().unwrap().modified().unwrap();
-            fs::write(&exe, "x".repeat(MSYS_DLL.len())).unwrap();
+            fs::write(&exe, &native_img).unwrap();
             File::options()
                 .write(true)
                 .open(&exe)
@@ -1321,7 +1549,9 @@ mod msys_args {
                 .set_modified(modified + Duration::from_secs(5))
                 .unwrap();
             assert!(!is_msys_program(&exe));
-            fs::write(&exe, format!("more{MSYS_DLL}")).unwrap();
+            let mut msys_bigger = msys_img;
+            msys_bigger.extend_from_slice(b"more");
+            fs::write(&exe, &msys_bigger).unwrap();
             File::options()
                 .write(true)
                 .open(&exe)
