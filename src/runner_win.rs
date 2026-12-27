@@ -396,7 +396,19 @@ pub fn with_interpreter(
         program = words.find(|word| *word != "-S").unwrap_or("bash");
     }
     let name = base(program);
-    let mut found = resolve_executable(OsStr::new(&name), cwd, env);
+    // Shebang scripts receive a Windows path (`C:/...`), so prefer Git Bash over a WSL launcher
+    // even when a WSL distribution is installed.
+    let mut found = if name.eq_ignore_ascii_case("bash")
+        || name.eq_ignore_ascii_case("bash.exe")
+        || name.eq_ignore_ascii_case("sh")
+        || name.eq_ignore_ascii_case("sh.exe")
+    {
+        git_bash::resolve_git_bash(env)
+            .ok_or_else(|| format_command_not_found(&name))
+            .or_else(|_| resolve_executable(OsStr::new(&name), cwd, env))
+    } else {
+        resolve_executable(OsStr::new(&name), cwd, env)
+    };
     if found.is_err() && name == "python3" {
         found = resolve_executable(OsStr::new("python"), cwd, env);
     }
@@ -713,6 +725,17 @@ mod git_bash {
             .iter()
             .map(|sub| root.join(sub).join(&file))
             .find(|path| path.is_file() && local_file(path))
+    }
+
+    pub(super) fn resolve_git_bash(env: &HashMap<OsString, OsString>) -> Option<PathBuf> {
+        let dirs: Vec<_> = env
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .into_iter()
+            .flat_map(|(_, path)| std::env::split_paths(path))
+            .filter(|dir| dir.is_absolute())
+            .collect();
+        discover(&dirs)
     }
 
     pub(super) fn resolve(
@@ -1340,6 +1363,8 @@ mod msys_args {
     }
 
     /// Bounded PE32/PE32+ import-table check that never loads the full image into memory.
+    /// Inspects only the standard import directory (intentionally ignores delay-load imports,
+    /// dynamic `LoadLibrary` calls, and raw strings embedded in data sections).
     fn pe_imports_dll(program: &Path, dll_name: &str) -> bool {
         use std::io::{Read, Seek, SeekFrom};
         let Ok(mut file) = std::fs::File::open(program) else {
@@ -1446,9 +1471,23 @@ mod msys_args {
             if file.seek(SeekFrom::Start(name_off)).is_err() {
                 continue;
             }
-            let Ok(n) = file.read(&mut name_buf) else {
-                continue;
-            };
+            let mut n = 0usize;
+            while n < name_buf.len() {
+                match file.read(&mut name_buf[n..]) {
+                    Ok(0) => break,
+                    Ok(k) => {
+                        let got_nul = name_buf[n..n + k].contains(&0);
+                        n += k;
+                        if got_nul {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        n = 0;
+                        break;
+                    }
+                }
+            }
             let Some(end) = name_buf[..n].iter().position(|&b| b == 0) else {
                 continue;
             };
@@ -2757,12 +2796,20 @@ mod cmd_lookup {
                 (vec!["/d", "/c", "echo x& call build.bat 1"], "x\r\nBUILD 1"),
                 (vec!["/d", "/c", "cmd", "/d", "/c", "build.bat", "1"], "BUILD 1"),
                 (vec!["/d", "/c", "cmd", "/d", "/c", "tool"], "TOOL-PATH"),
-                (vec!["/d", "/c", "tool & build.bat"], "TOOL-PATH\r\n'build.bat' is not recognized as an internal or external command,\r\noperable program or batch file."),
                 (vec!["/d", "/c", "if exist build.bat build 1"], "BUILD 1"),
                 (vec!["/d", "/c", "cd sub dir&& inner"], "INNER"),
             ] {
                 assert_eq!(f.run(Path::new(CMD), &args), want, "{args:?}");
             }
+            // Locale-independent check: `cmd.exe` error text is localized on non-English Windows.
+            let not_found = f.run(Path::new(CMD), &["/d", "/c", "tool & build.bat"]);
+            assert!(
+                not_found.starts_with("TOOL-PATH\r\n")
+                    && not_found.contains("build.bat")
+                    && !not_found.contains("BUILD 1")
+                    && !not_found.contains("TOOL-HERE"),
+                "unexpected output for tool & build.bat: {not_found:?}"
+            );
             // A wrapper on PATH started without a typed `cmd`, and a batch file of the project.
             assert_eq!(f.run(&f.base.join(r"bin\shim.cmd"), &[]), "TOOL-PATH");
             std::fs::write(f.cwd.join("uses.bat"), "@call build.bat 2\r\n").unwrap();

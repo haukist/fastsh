@@ -2681,6 +2681,7 @@ async fn open_output_redirect_async(
     .map_err(|e| format!("redirect open task failed: {e}"))?
 }
 
+/// Best-effort process-wide cap on concurrent detached heredoc/stdin feeder threads.
 const MAX_STDIN_FEEDER_THREADS: usize = 64;
 static ACTIVE_STDIN_FEEDERS: AtomicUsize = AtomicUsize::new(0);
 

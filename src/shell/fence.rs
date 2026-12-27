@@ -525,7 +525,7 @@ pub(crate) fn resolve_safe_write_target(
         return match null_policy {
             NullDevicePolicy::AllowSink => Ok(ResolvedWriteTarget::Stdout),
             NullDevicePolicy::RefuseDestructive => Err(format!(
-                "refusing to use stream device '{raw_path}' as a destination (the source would be lost)"
+                "refusing to use stream device '{raw_path}' as a destination"
             )),
         };
     }
@@ -533,7 +533,7 @@ pub(crate) fn resolve_safe_write_target(
         return match null_policy {
             NullDevicePolicy::AllowSink => Ok(ResolvedWriteTarget::Stderr),
             NullDevicePolicy::RefuseDestructive => Err(format!(
-                "refusing to use stream device '{raw_path}' as a destination (the source would be lost)"
+                "refusing to use stream device '{raw_path}' as a destination"
             )),
         };
     }

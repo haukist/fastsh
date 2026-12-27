@@ -200,6 +200,7 @@ struct ProxyConfig {
     allow_cidrs: Vec<IpCidr>,
     /// The proxies above that the command itself set (`HTTP_PROXY=... fetch ...`) and that are not
     /// among the user's own settings. Nobody vouched for them, so they are checked like any page.
+    /// Always empty when built via `resolve_proxy_config()`, which ignores command-inline overrides.
     set_by_command: Vec<String>,
 }
 
@@ -698,8 +699,13 @@ fn build_http_client(
         ))
         .default_headers(headers);
     if let Some(p_uri) = proxy_uri {
-        let proxy = reqwest::Proxy::all(p_uri)
-            .map_err(|e| format!("invalid proxy URL '{}': {e}", redact_proxy_uri(p_uri)))?;
+        let proxy = reqwest::Proxy::all(p_uri).map_err(|e| {
+            format!(
+                "invalid proxy URL '{}': {}",
+                redact_proxy_uri(p_uri),
+                e.without_url()
+            )
+        })?;
         builder = builder.proxy(proxy);
     }
     if let Some(res) = resolver {
@@ -707,7 +713,7 @@ fn build_http_client(
     }
     builder
         .build()
-        .map_err(|e| format!("failed to build HTTP client: {e}"))
+        .map_err(|e| format!("failed to build HTTP client: {}", e.without_url()))
 }
 
 fn get_or_build_proxy_client(rt: &WebRuntime, proxy_uri: &str) -> Result<Client, String> {
@@ -6457,6 +6463,15 @@ mod tests {
         assert!(!err_build.contains("alice"), "got: {err_build}");
         assert!(!err_build.contains("supersecret"), "got: {err_build}");
         assert!(err_build.contains("***@"), "got: {err_build}");
+
+        // Unsupported proxy scheme (`socks` feature is disabled) ensures reqwest's own error
+        // cannot leak credentials from either `Proxy::all` or `ClientBuilder::build`.
+        if let Err(err_socks_build) =
+            build_http_client(None, Some("socks5://alice:supersecret@127.0.0.1:1080"))
+        {
+            assert!(!err_socks_build.contains("alice"), "got: {err_socks_build}");
+            assert!(!err_socks_build.contains("supersecret"), "got: {err_socks_build}");
+        }
 
         let socks_cfg = ProxyConfig {
             https_proxy: Some("socks5://alice:supersecret@127.0.0.1:1080".into()),
